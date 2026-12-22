@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(os.path.dirname(HERE), "spacedmigrate.py")
@@ -134,6 +135,76 @@ def main():
         report = json.loads(buf.getvalue())
         assert report["status"] == "ok", report
         assert any(u["problem"] == "ownership" for u in report["unresolved"]), report
+
+        src7 = os.path.join(tmp, "disk7")
+        make_tree(src7, {"small.txt": "s7"})
+        big = os.path.join(src7, "big.bin")
+        with open(big, "wb") as f:
+            f.truncate(64 * 1024 * 1024)
+        dst7 = os.path.join(tmp, "d7")
+        proc = subprocess.Popen(
+            [sys.executable, TOOL, "copy", "--src", src7, "--dst", dst7],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        tmpfile = os.path.join(dst7, ".spacedmigrate-big.bin.tmp")
+        deadline = time.time() + 20
+        while not os.path.exists(tmpfile) and time.time() < deadline:
+            time.sleep(0.005)
+        assert os.path.exists(tmpfile), "copy never started writing a temp file"
+        proc.kill()
+        proc.wait()
+        p = run(["copy", "--src", src7, "--dst", dst7])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        assert report["status"] == "ok", report
+        assert not [u for u in report["unresolved"] if u["problem"] == "conflict"], report
+        assert spacedmigrate.file_sha256(os.path.join(dst7, "big.bin")) == \
+               spacedmigrate.file_sha256(big), "half-copied file not finished on retry"
+        assert not any(n.endswith(".tmp") for n in os.listdir(dst7)), os.listdir(dst7)
+
+        src8 = os.path.join(tmp, "disk8")
+        make_tree(src8, {"data/real.txt": "real8"})
+        outside = os.path.join(tmp, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("OUTSIDE8")
+        os.symlink(outside, os.path.join(src8, "outlink"))
+        os.symlink("nowhere-9", os.path.join(src8, "broken.link"))
+        os.symlink("data", os.path.join(src8, "dirlink"))
+        os.makedirs(os.path.join(src8, "emptydir"))
+        os.chmod(os.path.join(src8, "emptydir"), 0o750)
+        dst8 = os.path.join(tmp, "d8")
+        p = run(["copy", "--src", src8, "--dst", dst8])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        assert report["status"] == "ok", report
+        assert report["copied"] == 4, report
+        assert report["skipped"] == 0, report
+        outlink = os.path.join(dst8, "outlink")
+        assert os.path.islink(outlink), "link to outside file not kept as a link"
+        assert os.readlink(outlink) == outside
+        assert open(outlink).read() == "OUTSIDE8"
+        broken = os.path.join(dst8, "broken.link")
+        assert os.path.islink(broken) and os.readlink(broken) == "nowhere-9", "broken link lost"
+        dirlink = os.path.join(dst8, "dirlink")
+        assert os.path.islink(dirlink) and os.readlink(dirlink) == "data", "folder link lost"
+        empty = os.path.join(dst8, "emptydir")
+        assert os.path.isdir(empty), "empty folder lost"
+        assert stat.S_IMODE(os.stat(empty).st_mode) == 0o750, "empty folder mode lost"
+        assert spacedmigrate.file_sha256(os.path.join(dst8, "data", "real.txt")) == \
+               spacedmigrate.file_sha256(os.path.join(src8, "data", "real.txt"))
+
+        src9 = os.path.join(tmp, "disk9")
+        make_tree(src9, {"sub/a.txt": "a9"})
+        p = run(["copy", "--src", src9, "--dst", os.path.join(src9, "sub")])
+        assert p.returncode == 2, p.returncode
+        assert "overlap" in p.stdout, p.stdout
+        assert not any(n.startswith(".spacedmigrate")
+                       for n in os.listdir(os.path.join(src9, "sub"))), "wrote inside src"
+        p = run(["copy", "--src", os.path.join(src9, "sub"), "--dst", tmp])
+        assert p.returncode == 2, p.returncode
+        assert "overlap" in p.stdout, p.stdout
+        p = run(["copy", "--src", src9, "--dst", src9])
+        assert p.returncode == 2, p.returncode
+        assert "overlap" in p.stdout, p.stdout
 
     print("ok")
 

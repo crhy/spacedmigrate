@@ -171,6 +171,29 @@ def is_temp_name(name):
     return name.startswith(TMP_PREFIX) and name.endswith(TMP_SUFFIX)
 
 
+def kind_of(path):
+    if os.path.islink(path):
+        return "link"
+    if os.path.isdir(path):
+        return "folder"
+    return "file"
+
+
+def conflict(path, src_type, kept_type, **extra):
+    entry = {"path": path, "problem": "conflict", "src_type": src_type, "kept_type": kept_type}
+    entry.update(extra)
+    return entry
+
+
+def under_blocked(rel, blocked):
+    parent = os.path.dirname(rel)
+    while parent:
+        if blocked.get(parent):
+            return True
+        parent = os.path.dirname(parent)
+    return False
+
+
 def cleanup_temp(dst):
     if not os.path.isdir(dst):
         return
@@ -220,7 +243,8 @@ def cmd_copy(args):
                 plan.append((rel, full, dst, "link"))
                 total += os.lstat(full).st_size
                 continue
-            if os.path.isfile(dst) and file_sha256(dst) == file_sha256(full):
+            if os.path.isfile(dst) and not os.path.islink(dst) \
+                    and file_sha256(dst) == file_sha256(full):
                 skipped += 1
                 continue
             plan.append((rel, full, dst, "file"))
@@ -238,43 +262,51 @@ def cmd_copy(args):
         sys.exit(2)
     unresolved = []
     copied = 0
+    blocked = {}
     for rel, full in dirs:
+        if blocked.get(os.path.dirname(rel)):
+            continue
         d = os.path.join(args.dst, rel)
-        os.makedirs(d, exist_ok=True)
-        st = os.lstat(full)
-        try:
-            os.chmod(d, stat.S_IMODE(st.st_mode))
-            os.chown(d, st.st_uid, st.st_gid)
-        except OSError:
-            unresolved.append({
-                "path": rel,
-                "problem": "ownership",
-                "src_uid": st.st_uid,
-                "src_gid": st.st_gid,
-            })
+        if not os.path.lexists(d):
+            os.makedirs(d, exist_ok=True)
+            continue
+        kept = kind_of(d)
+        if kept == "folder":
+            continue
+        blocked[rel] = True
+        unresolved.append(conflict(rel, "folder", kept))
     for rel, full, dst, kind in plan:
+        if under_blocked(rel, blocked):
+            continue
         dstdir = os.path.dirname(dst) or args.dst
         os.makedirs(dstdir, exist_ok=True)
         if kind == "link":
             target = os.readlink(full)
-            if os.path.islink(dst) and os.readlink(dst) == target:
-                skipped += 1
+            if os.path.islink(dst):
+                if os.readlink(dst) == target:
+                    skipped += 1
+                    continue
+                unresolved.append(conflict(rel, kind, kind_of(dst),
+                                           src_target=target, kept_target=os.readlink(dst)))
                 continue
             if os.path.lexists(dst):
-                os.unlink(dst)
+                unresolved.append(conflict(rel, kind, kind_of(dst)))
+                continue
             os.symlink(target, dst)
             copied += 1
         else:
-            if os.path.isfile(dst) and not os.path.islink(dst):
-                dst_sha = file_sha256(dst)
-                if dst_sha != file_sha256(full):
-                    unresolved.append({
-                        "path": rel,
-                        "problem": "conflict",
-                        "kept_sha256": dst_sha,
-                        "src_sha256": file_sha256(full),
-                    })
+            if os.path.lexists(dst):
+                kept = kind_of(dst)
+                if kept != "file":
+                    unresolved.append(conflict(rel, kind, kept))
                     continue
+                dst_sha = file_sha256(dst)
+                if dst_sha == file_sha256(full):
+                    skipped += 1
+                    continue
+                unresolved.append(conflict(rel, kind, kept,
+                                           kept_sha256=dst_sha, src_sha256=file_sha256(full)))
+                continue
             tmp = os.path.join(dstdir, TMP_PREFIX + os.path.basename(dst) + TMP_SUFFIX)
             shutil.copyfile(full, tmp)
             with open(tmp, "rb") as f:
@@ -301,6 +333,27 @@ def cmd_copy(args):
             }
             write_report(args.report, report)
             sys.exit(3)
+    for rel, full in sorted(dirs, key=lambda item: item[0].count(os.sep), reverse=True):
+        if blocked.get(os.path.dirname(rel)):
+            continue
+        d = os.path.join(args.dst, rel)
+        if not os.path.isdir(d):
+            continue
+        st = os.lstat(full)
+        try:
+            os.chmod(d, stat.S_IMODE(st.st_mode))
+            os.chown(d, st.st_uid, st.st_gid)
+        except OSError:
+            unresolved.append({
+                "path": rel,
+                "problem": "ownership",
+                "src_uid": st.st_uid,
+                "src_gid": st.st_gid,
+            })
+        try:
+            os.utime(d, (st.st_atime, st.st_mtime))
+        except OSError:
+            pass
     report = {
         "status": "ok",
         "copied": copied,

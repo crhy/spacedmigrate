@@ -163,25 +163,67 @@ def cmd_diff(args):
     print(json.dumps(result, indent=2))
 
 
+TMP_PREFIX = ".spacedmigrate-"
+TMP_SUFFIX = ".tmp"
+
+
+def is_temp_name(name):
+    return name.startswith(TMP_PREFIX) and name.endswith(TMP_SUFFIX)
+
+
+def cleanup_temp(dst):
+    if not os.path.isdir(dst):
+        return
+    for dirpath, dirnames, filenames in os.walk(dst):
+        for name in filenames:
+            if is_temp_name(name):
+                try:
+                    os.unlink(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+
+
 def cmd_copy(args):
     if not os.path.isdir(args.src):
         print("source disk missing: " + args.src)
         sys.exit(2)
+    src_real = os.path.realpath(args.src)
+    dst_real = os.path.realpath(args.dst)
+    if dst_real == src_real or dst_real.startswith(src_real + os.sep) \
+            or src_real.startswith(dst_real + os.sep):
+        print("src and dst overlap: " + args.src + " and " + args.dst)
+        sys.exit(2)
+    cleanup_temp(args.dst)
+    dirs = []
     plan = []
     total = 0
     skipped = 0
     for dirpath, dirnames, filenames in os.walk(args.src):
         dirnames.sort()
+        for name in sorted(dirnames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, args.src)
+            if is_secret(rel):
+                continue
+            if os.path.islink(full):
+                plan.append((rel, full, os.path.join(args.dst, rel), "link"))
+                total += os.lstat(full).st_size
+            else:
+                dirs.append((rel, full))
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, args.src)
             if is_secret(rel):
                 continue
             dst = os.path.join(args.dst, rel)
+            if os.path.islink(full):
+                plan.append((rel, full, dst, "link"))
+                total += os.lstat(full).st_size
+                continue
             if os.path.isfile(dst) and file_sha256(dst) == file_sha256(full):
                 skipped += 1
                 continue
-            plan.append((rel, full, dst))
+            plan.append((rel, full, dst, "file"))
             total += os.path.getsize(full)
     if args.capacity is not None and total > args.capacity:
         report = {
@@ -196,22 +238,13 @@ def cmd_copy(args):
         sys.exit(2)
     unresolved = []
     copied = 0
-    for rel, full, dst in plan:
-        if os.path.isfile(dst):
-            dst_sha = file_sha256(dst)
-            if dst_sha != file_sha256(full):
-                unresolved.append({
-                    "path": rel,
-                    "problem": "conflict",
-                    "kept_sha256": dst_sha,
-                    "src_sha256": file_sha256(full),
-                })
-                continue
-        os.makedirs(os.path.dirname(dst) or args.dst, exist_ok=True)
-        shutil.copy2(full, dst)
-        st = os.stat(full)
+    for rel, full in dirs:
+        d = os.path.join(args.dst, rel)
+        os.makedirs(d, exist_ok=True)
+        st = os.lstat(full)
         try:
-            os.chown(dst, st.st_uid, st.st_gid)
+            os.chmod(d, stat.S_IMODE(st.st_mode))
+            os.chown(d, st.st_uid, st.st_gid)
         except OSError:
             unresolved.append({
                 "path": rel,
@@ -219,7 +252,46 @@ def cmd_copy(args):
                 "src_uid": st.st_uid,
                 "src_gid": st.st_gid,
             })
-        copied += 1
+    for rel, full, dst, kind in plan:
+        dstdir = os.path.dirname(dst) or args.dst
+        os.makedirs(dstdir, exist_ok=True)
+        if kind == "link":
+            target = os.readlink(full)
+            if os.path.islink(dst) and os.readlink(dst) == target:
+                skipped += 1
+                continue
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(target, dst)
+            copied += 1
+        else:
+            if os.path.isfile(dst) and not os.path.islink(dst):
+                dst_sha = file_sha256(dst)
+                if dst_sha != file_sha256(full):
+                    unresolved.append({
+                        "path": rel,
+                        "problem": "conflict",
+                        "kept_sha256": dst_sha,
+                        "src_sha256": file_sha256(full),
+                    })
+                    continue
+            tmp = os.path.join(dstdir, TMP_PREFIX + os.path.basename(dst) + TMP_SUFFIX)
+            shutil.copyfile(full, tmp)
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
+            shutil.copystat(full, tmp)
+            os.replace(tmp, dst)
+            st = os.stat(full)
+            try:
+                os.chown(dst, st.st_uid, st.st_gid)
+            except OSError:
+                unresolved.append({
+                    "path": rel,
+                    "problem": "ownership",
+                    "src_uid": st.st_uid,
+                    "src_gid": st.st_gid,
+                })
+            copied += 1
         if args.fail_after and copied >= args.fail_after:
             report = {
                 "status": "interrupted",
@@ -247,18 +319,20 @@ def write_report(path, report):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="spacedmigrate")
+    parser = argparse.ArgumentParser(
+        prog="spacedmigrate",
+        description="Migration rehearsal: scan and diff only read; copy writes to --dst.")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p_scan = sub.add_parser("scan")
+    p_scan = sub.add_parser("scan", description="Read-only: inventory source disks.")
     p_scan.add_argument("roots", nargs="+")
     p_scan.add_argument("--out")
     p_scan.add_argument("--manifest")
     p_scan.set_defaults(func=cmd_scan)
-    p_diff = sub.add_parser("diff")
+    p_diff = sub.add_parser("diff", description="Read-only: compare two scans by stable ID.")
     p_diff.add_argument("old")
     p_diff.add_argument("new")
     p_diff.set_defaults(func=cmd_diff)
-    p_copy = sub.add_parser("copy")
+    p_copy = sub.add_parser("copy", description="Writes to --dst: rehearse a migration.")
     p_copy.add_argument("--src", required=True)
     p_copy.add_argument("--dst", required=True)
     p_copy.add_argument("--capacity", type=int)

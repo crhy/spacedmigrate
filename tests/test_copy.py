@@ -206,6 +206,115 @@ def main():
         assert p.returncode == 2, p.returncode
         assert "overlap" in p.stdout, p.stdout
 
+        base = os.path.join(tmp, "conf")
+        os.makedirs(base)
+
+        def conflicts_of(report):
+            return [u for u in report["unresolved"] if u["problem"] == "conflict"]
+
+        srcA = os.path.join(base, "srcA")
+        make_tree(srcA, {"other.txt": "A other"})
+        os.symlink("/etc/hosts", os.path.join(srcA, "link"))
+        dstA = os.path.join(base, "dstA")
+        make_tree(dstA, {"link": "USER REAL DATA\n"})
+        p = run(["copy", "--src", srcA, "--dst", dstA])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        conflicts = conflicts_of(report)
+        assert len(conflicts) == 1, report
+        assert conflicts[0]["path"] == "link", report
+        assert (conflicts[0]["src_type"], conflicts[0]["kept_type"]) == ("link", "file"), report
+        assert not os.path.islink(os.path.join(dstA, "link")), "real file destroyed by a link"
+        with open(os.path.join(dstA, "link")) as f:
+            assert f.read() == "USER REAL DATA\n", "destination content not kept"
+        assert spacedmigrate.file_sha256(os.path.join(dstA, "other.txt")) == \
+               spacedmigrate.file_sha256(os.path.join(srcA, "other.txt"))
+
+        srcB = os.path.join(base, "srcB")
+        make_tree(srcB, {"top.txt": "B top"})
+        os.symlink("somewhere", os.path.join(srcB, "lnk"))
+        dstB = os.path.join(base, "dstB")
+        make_tree(dstB, {"lnk/child.txt": "B child"})
+        p = run(["copy", "--src", srcB, "--dst", dstB])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        conflicts = conflicts_of(report)
+        assert len(conflicts) == 1, report
+        assert conflicts[0]["path"] == "lnk", report
+        assert (conflicts[0]["src_type"], conflicts[0]["kept_type"]) == ("link", "folder"), report
+        assert os.path.isdir(os.path.join(dstB, "lnk")), "folder destroyed by a link"
+        with open(os.path.join(dstB, "lnk", "child.txt")) as f:
+            assert f.read() == "B child", "folder content not kept"
+        assert spacedmigrate.file_sha256(os.path.join(dstB, "top.txt")) == \
+               spacedmigrate.file_sha256(os.path.join(srcB, "top.txt"))
+
+        srcC = os.path.join(base, "srcC")
+        make_tree(srcC, {"f.txt": "C NEW"})
+        dstC = os.path.join(base, "dstC")
+        os.makedirs(dstC)
+        outsideC = os.path.join(base, "outsideC.txt")
+        with open(outsideC, "w") as f:
+            f.write("C OLD TARGET")
+        os.symlink(outsideC, os.path.join(dstC, "f.txt"))
+        p = run(["copy", "--src", srcC, "--dst", dstC])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        conflicts = conflicts_of(report)
+        assert len(conflicts) == 1, report
+        assert conflicts[0]["path"] == "f.txt", report
+        assert (conflicts[0]["src_type"], conflicts[0]["kept_type"]) == ("file", "link"), report
+        assert os.path.islink(os.path.join(dstC, "f.txt")), "destination link replaced"
+        with open(outsideC) as f:
+            assert f.read() == "C OLD TARGET", "link target overwritten"
+
+        srcD = os.path.join(base, "srcD")
+        make_tree(srcD, {"conf/f1.txt": "D1", "conf/deep/f2.txt": "D2"})
+        dstD = os.path.join(base, "dstD")
+        make_tree(dstD, {"conf": "I AM A FILE\n", "keep.txt": "D keep"})
+        p = run(["copy", "--src", srcD, "--dst", dstD])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        conflicts = conflicts_of(report)
+        assert len(conflicts) == 1, report
+        assert conflicts[0]["path"] == "conf", report
+        assert (conflicts[0]["src_type"], conflicts[0]["kept_type"]) == ("folder", "file"), report
+        with open(os.path.join(dstD, "conf")) as f:
+            assert f.read() == "I AM A FILE\n", "destination file destroyed by a folder"
+        assert not os.path.exists(os.path.join(dstD, "conf", "f1.txt")), "copied below a conflict"
+        with open(os.path.join(dstD, "keep.txt")) as f:
+            assert f.read() == "D keep", "sibling file lost"
+
+        srcE = os.path.join(base, "srcE")
+        make_tree(srcE, {"doc": "E file"})
+        dstE = os.path.join(base, "dstE")
+        make_tree(dstE, {"doc/inside.txt": "E inside"})
+        p = run(["copy", "--src", srcE, "--dst", dstE])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        conflicts = conflicts_of(report)
+        assert len(conflicts) == 1, report
+        assert conflicts[0]["path"] == "doc", report
+        assert (conflicts[0]["src_type"], conflicts[0]["kept_type"]) == ("file", "folder"), report
+        with open(os.path.join(dstE, "doc", "inside.txt")) as f:
+            assert f.read() == "E inside", "folder destroyed by a file"
+
+        srcF = os.path.join(base, "srcF")
+        make_tree(srcF, {"ro/a.txt": "F a", "ro/deep/b.txt": "F b"})
+        os.chmod(os.path.join(srcF, "ro"), 0o500)
+        dstF = os.path.join(base, "dstF")
+        p = run(["copy", "--src", srcF, "--dst", dstF])
+        assert p.returncode == 0, p.stderr
+        report = json.loads(p.stdout)
+        assert report["status"] == "ok", report
+        assert not conflicts_of(report), report
+        assert report["copied"] == 2, report
+        for rel in ("ro/a.txt", "ro/deep/b.txt"):
+            assert spacedmigrate.file_sha256(os.path.join(dstF, rel)) == \
+                   spacedmigrate.file_sha256(os.path.join(srcF, rel)), rel
+        assert stat.S_IMODE(os.stat(os.path.join(dstF, "ro")).st_mode) == 0o500
+        assert int(os.stat(os.path.join(dstF, "ro")).st_mtime) == \
+               int(os.stat(os.path.join(srcF, "ro")).st_mtime), "folder time not preserved"
+
     print("ok")
 
 

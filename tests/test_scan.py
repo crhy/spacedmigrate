@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-rhY-1.0 OR GPL-3.0-or-later
 import json
 import os
 import subprocess

@@ -9,3 +9,5 @@ Migration rehearsal. `scan` and `diff` only read: `scan` builds a reviewable inv
     python3 spacedmigrate.py copy --src DISK --dst DISK [--capacity BYTES] [--fail-after N] [--report r.json]
 
 Tests: `python3 tests/test_scan.py`, `python3 tests/test_diff.py`, `python3 tests/test_copy.py`.
+
+Licence: rhY License 1.0 (see [LICENSE](LICENSE)), SPDX `LicenseRef-rhY-1.0 OR GPL-3.0-or-later`; parts that come from other projects keep their own licenses.
